@@ -3,11 +3,20 @@ Logging-Konfiguration – tägliche rotierende Log-Dateien + Konsole.
 """
 import logging
 import os
+import re
 import time
 from logging.handlers import TimedRotatingFileHandler
 
 _SCREENSHOT_MAX_AGE_DAYS = 7
 _LOG_MAX_AGE_DAYS = 21
+
+# Der Bot-Token steckt in jeder Telegram-URL und damit auch in Tracebacks von requests.
+_TELEGRAM_TOKEN_RE = re.compile(r"\d{6,}:[A-Za-z0-9_-]{30,}")
+
+
+class _MaskingFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return _TELEGRAM_TOKEN_RE.sub("***TOKEN***", super().format(record))
 
 
 def _cleanup_old_files(log_dir: str) -> None:
@@ -53,7 +62,7 @@ def setup_logging(log_dir: str = "logs", level: int = logging.INFO) -> None:
     # Konsolen-Handler
     console_handler = logging.StreamHandler()
     console_handler.setLevel(level)
-    console_format = logging.Formatter(
+    console_format = _MaskingFormatter(
         fmt="%(asctime)s [%(levelname)-8s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
@@ -68,7 +77,7 @@ def setup_logging(log_dir: str = "logs", level: int = logging.INFO) -> None:
         encoding="utf-8",
     )
     file_handler.setLevel(logging.DEBUG)
-    file_format = logging.Formatter(
+    file_format = _MaskingFormatter(
         fmt="%(asctime)s [%(levelname)-8s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
@@ -76,6 +85,8 @@ def setup_logging(log_dir: str = "logs", level: int = logging.INFO) -> None:
 
     # Playwright-Logs reduzieren (sehr verbose)
     logging.getLogger("playwright").setLevel(logging.WARNING)
+    # DEBUG von urllib3 schreibt jede Telegram-Abfrage (alle 30 s) samt URL ins Log.
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
 
     root_logger.addHandler(console_handler)
     root_logger.addHandler(file_handler)
