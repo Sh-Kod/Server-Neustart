@@ -176,7 +176,7 @@ Datei: cinema_overrides.yaml (committed, kein sensitiver Inhalt)
 Mechanismus: Config._apply_overrides() + lamp_config._apply_overrides()
              → merged vor _validate() / projectors-Liste
              → config.yaml-Dicts werden in-place überschrieben
-Aktuelle Einträge: kino06 + kino07 → type: "pending"
+Aktuelle Einträge: kino06 + kino07 + kino10 → type: "pending" (Kino 10: Leihgerät bis ca. Januar 2027, Eintrag dann löschen)
 Neue Kinos: einfach weiteren Eintrag hinzufügen
 ```
 
@@ -219,7 +219,7 @@ python main.py --test-lamps
 ```
 Doremi/DCP2000 : Kino 01–05, 09–13  → handlers/doremi.py
 IMS3000        : Kino 08             → handlers/ims3000.py
-pending        : Kino 06, 07         → kein Reboot, kein Lampen-/Health-Check
+pending        : Kino 06, 07, 10     → kein Reboot, kein Lampen-/Health-Check, nicht im Sofort-Reboot-Menü
                                         gesetzt via cinema_overrides.yaml (kein config.yaml-Eingriff)
 Barco          : optional            → barco_projector.py + snmp_client.py
 ```

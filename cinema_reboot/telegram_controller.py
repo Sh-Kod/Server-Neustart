@@ -375,7 +375,11 @@ class TelegramController:
             self._send(chat_id, "Bitte *1*, *2* oder *3* eingeben.")
 
     def _dialog_server_select_edit(self, chat_id: str, text: str) -> None:
-        cinemas = self._config.cinemas
+        # Muss dieselbe Liste sein wie in _cmd_immediate, sonst stimmen die Nummern nicht.
+        cinemas = (
+            self._config.reboot_cinemas if self._dm.get("for_immediate")
+            else self._config.cinemas
+        )
 
         # Sofort-Reboot: Mehrfachauswahl unterstützen
         if self._dm.get("for_immediate"):
@@ -624,7 +628,7 @@ class TelegramController:
     # ══════════════════════════════════════════════════════════════════════════
 
     def _cmd_immediate(self, chat_id: str) -> None:
-        cinemas = self._config.cinemas
+        cinemas = self._config.reboot_cinemas
         lines = ["⚡ *Sofort-Reboot* – Kino(s) wählen:\n"]
         for i, c in enumerate(cinemas, 1):
             lines.append(f"{i}. {c['name']} ({c['id']}) – {c['ip']}")
