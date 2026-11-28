@@ -8,10 +8,16 @@ venv/
 
 # Konfiguration mit Zugangsdaten (NICHT ins Repo!)
 config.yaml
+config.yaml.bak
+*.bak
 
 # Laufzeit-Dateien
 state.json
 schedule_today.json
+health_state.json
+lamp_state.json
+temp_thresholds.json
+cinema_reboot.lock
 logs/
 
 # Playwright

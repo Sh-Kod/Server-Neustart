@@ -5,6 +5,7 @@ Zwei Modi:
   2. start_background_updater() – Hintergrund-Thread, prüft alle 30 Sek.
                                    Bei Update: zieht Code + signalisiert Neustart
 """
+import html
 import logging
 import subprocess
 import sys
@@ -33,6 +34,12 @@ def _find_git() -> str:
 
 _GIT_EXE = _find_git()
 
+# Fehlschläge in Folge, ab denen ein Alarm rausgeht (30 s Intervall → 5 Minuten)
+_ALERT_AFTER_FAILURES = 10
+
+# Letzte Git-Fehlermeldung, damit Aufrufer sie loggen können (z.B. "dubious ownership")
+_last_git_error = ""
+
 
 def _git(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
@@ -43,23 +50,37 @@ def _git(*args: str) -> subprocess.CompletedProcess:
     )
 
 
+def _remember_error(result: subprocess.CompletedProcess) -> None:
+    global _last_git_error
+    _last_git_error = (result.stderr or result.stdout or "").strip() or f"Exit-Code {result.returncode}"
+
+
 def _git_available() -> bool:
-    return _git("--version").returncode == 0
+    try:
+        return _git("--version").returncode == 0
+    except OSError as exc:
+        global _last_git_error
+        _last_git_error = str(exc)
+        return False
 
 
 def _current_branch() -> str | None:
     result = _git("rev-parse", "--abbrev-ref", "HEAD")
     if result.returncode != 0:
+        _remember_error(result)
         return None
     return result.stdout.strip()
 
 
 def _fetch_and_count(branch: str) -> int:
     """Gibt Anzahl neuer Commits im Remote zurück, -1 bei Fehler."""
-    if _git("fetch", "origin", branch).returncode != 0:
+    result = _git("fetch", "origin", branch)
+    if result.returncode != 0:
+        _remember_error(result)
         return -1
     result = _git("rev-list", "HEAD..FETCH_HEAD", "--count")
     if result.returncode != 0:
+        _remember_error(result)
         return -1
     try:
         return int(result.stdout.strip())
@@ -104,12 +125,12 @@ def check_and_update() -> bool:
         False – kein Update oder Git nicht verfügbar
     """
     if not _git_available():
-        logger.debug("Git nicht gefunden – Auto-Update übersprungen.")
+        logger.warning(f"Git nicht gefunden – Auto-Update übersprungen: {_last_git_error}")
         return False
 
     branch = _current_branch()
     if branch is None:
-        logger.debug("Kein Git-Repository – Auto-Update übersprungen.")
+        logger.warning(f"Git-Zweig nicht lesbar – Auto-Update übersprungen: {_last_git_error}")
         return False
 
     logger.info(f"Prüfe auf Updates (Branch: {branch})...")
@@ -118,6 +139,8 @@ def check_and_update() -> bool:
     if count <= 0:
         if count == 0:
             logger.info("Kein Update verfügbar.")
+        else:
+            logger.warning(f"Update-Check fehlgeschlagen: {_last_git_error}")
         return False
 
     logger.info(f"Update gefunden: {count} neuer Commit(s) – wird installiert...")
@@ -128,31 +151,48 @@ def check_and_update() -> bool:
     return False
 
 
-def start_background_updater(app_state: "AppState", notify_fn=None) -> None:
+def _send_alert(alert_fn, text: str) -> None:
+    if not alert_fn:
+        return
+    try:
+        alert_fn(f"⚠️ <b>Auto-Updater defekt</b>\n{html.escape(text)}")
+    except Exception as exc:
+        logger.warning(f"Updater-Alarm fehlgeschlagen: {exc}")
+
+
+def start_background_updater(app_state: "AppState", notify_fn=None, alert_fn=None) -> None:
     """Startet einen Daemon-Thread, der alle 30 Sekunden auf Updates prüft.
 
     Bei einem gefundenen Update wird der Code gezogen und app_state.signal_update()
-    aufgerufen – das beendet die Hauptschleife, woraufhin main.py den Prozess neu startet.
+    aufgerufen – das beendet die Hauptschleife, woraufhin der Dienstmanager (NSSM)
+    das Programm neu startet.
 
     notify_fn: optionale Funktion die vor dem Neustart aufgerufen wird (z.B. Telegram-Nachricht)
+    alert_fn:  optionale Funktion für Alarme, wenn der Updater nicht arbeiten kann
     """
     if not _git_available():
-        logger.debug("Git nicht gefunden – Hintergrund-Updater deaktiviert.")
+        message = f"Git nicht gefunden: {_last_git_error}"
+        logger.warning(f"{message} – Hintergrund-Updater deaktiviert.")
+        _send_alert(alert_fn, message)
         return
 
     branch = _current_branch()
     if branch is None:
-        logger.debug("Kein Git-Repository – Hintergrund-Updater deaktiviert.")
+        message = f"Git-Zweig nicht lesbar: {_last_git_error}"
+        logger.warning(f"{message} – Hintergrund-Updater deaktiviert.")
+        _send_alert(alert_fn, message)
         return
 
     def _loop() -> None:
         logger.info(f"Hintergrund-Updater gestartet (alle {UPDATE_INTERVAL_SECONDS}s, Branch: {branch}).")
+        failures = 0
         while not app_state.shutdown_requested:
             time.sleep(UPDATE_INTERVAL_SECONDS)
             if app_state.shutdown_requested:
                 break
             try:
                 count = _fetch_and_count(branch)
+                failed = count < 0
                 if count > 0:
                     logger.info(f"Hintergrund-Update: {count} neuer Commit(s) gefunden – installiere...")
                     if _apply_update(branch):
@@ -164,8 +204,19 @@ def start_background_updater(app_state: "AppState", notify_fn=None) -> None:
                                 logger.warning(f"Update-Benachrichtigung fehlgeschlagen: {e}")
                         app_state.signal_update()
                         break
+                    failed = True
                 elif count == 0:
                     logger.debug("Hintergrund-Update: kein neuer Commit.")
+
+                if failed:
+                    failures += 1
+                    if failures == 1:
+                        logger.warning(f"Hintergrund-Update fehlgeschlagen: {_last_git_error}")
+                    if failures == _ALERT_AFTER_FAILURES:
+                        _send_alert(alert_fn, f"{failures} Fehlschläge in Folge: {_last_git_error}")
+                elif failures:
+                    logger.info(f"Hintergrund-Updater funktioniert wieder (nach {failures} Fehlschlägen).")
+                    failures = 0
             except Exception as exc:
                 logger.warning(f"Hintergrund-Updater Fehler: {exc}")
 
