@@ -48,6 +48,11 @@ class IMS3000Handler(BaseHandler):
 
     LOGIN_PATH = "/web/login.php"
 
+    # So lange wartet der Handler nach dem Reboot-Klick auf Dialog oder Countdown
+    REBOOT_REACTION_TIMEOUT_MS = 15_000
+    # Fenster, in dem der Server nach fehlendem Countdown trotzdem herunterfahren darf
+    SHUTDOWN_DETECT_SECONDS = 120
+
     # ── Login ─────────────────────────────────────────────────────────────────
     SEL_USERNAME_INPUT = "input[name='username']"
     SEL_PASSWORD_INPUT = "input[name='password']"
@@ -243,7 +248,8 @@ class IMS3000Handler(BaseHandler):
         IMS3000 zeigt nach Reboot-Klick einen nativen browser confirm()-Dialog:
           - "Ingest is currently running! Do you really want to reboot?"   → Abbrechen
           - "Playback is currently running! Do you really want to reboot?" → Abbrechen
-          - Sonstige Bestätigung (kein laufender Prozess)                 → OK / Accept
+          - Jeder andere Dialog                                            → Abbrechen (UI_UNCLEAR)
+        Im Ruhezustand erscheint kein Dialog, sondern direkt der Countdown.
         """
         # Power-Button (nav "Logout") finden – count() wie Pre-Check (kein visibility-Check)
         if page.locator(self.SEL_POWER_BUTTON).count() == 0:
@@ -280,70 +286,93 @@ class IMS3000Handler(BaseHandler):
                                  message="IMS3000 'Reboot'-Button im Dialog nicht gefunden.")
 
         # ── ROTE GRENZE: nativen confirm()-Dialog abfangen ───────────────────
-        # IMS3000 nutzt window.confirm() nach Reboot-Klick.
-        # WICHTIG: Im Handler NUR dismiss()/accept() aufrufen – keine page-Operationen!
+        # Im Ruhezustand erscheint nach dem Reboot-Klick kein Dialog (Logs 12.–26.11.2026),
+        # jeder Dialog ist also eine Warnung des Servers und wird abgelehnt – auch unbekannte Texte.
+        # WICHTIG: Im Handler NUR dismiss() aufrufen – keine page-Operationen!
         dialog_result: list[tuple[str, str]] = []  # (typ, nachricht)
 
         def _on_dialog(dialog) -> None:
             msg = dialog.message
             self.logger.info(f"[{self.cinema_name}] IMS3000 nativer Dialog: '{msg}'")
+            if "Playback is currently running" in msg:
+                kind = "playback"
+            elif "Ingest is currently running" in msg:
+                kind = "ingest"
+            else:
+                kind = "unknown"
+            dialog_result.append((kind, msg))
             try:
-                if "Playback is currently running" in msg:
-                    dialog_result.append(("playback", msg))
-                    dialog.dismiss()
-                elif "Ingest is currently running" in msg:
-                    dialog_result.append(("ingest", msg))
-                    dialog.dismiss()
-                else:
-                    dialog_result.append(("accept", msg))
-                    dialog.accept()
+                dialog.dismiss()
             except Exception as e:
                 self.logger.warning(f"[{self.cinema_name}] Dialog-Fehler (ignoriert): {e}")
 
         page.on("dialog", _on_dialog)
 
-        # ✅ NUR "Reboot" klicken → löst nativen confirm()-Dialog aus
+        # ✅ NUR "Reboot" klicken → löst ggf. nativen confirm()-Dialog aus
         page.locator(self.SEL_DIALOG_REBOOT).click()
         self.logger.info(f"[{self.cinema_name}] IMS3000 'Reboot' geklickt.")
 
-        # Kurz warten bis Dialog-Handler ausgelöst wurde
-        time.sleep(2)
+        self.logger.info(f"[{self.cinema_name}] Warte auf Reboot-Countdown oder Server-Dialog...")
+        self._wait_for_reboot_reaction(page, dialog_result)
 
-        # Dialog-Ergebnis auswerten
         if dialog_result:
             dtype, msg = dialog_result[0]
+            self._close_power_dialog(page)
             if dtype == "playback":
                 self.logger.critical(
                     f"[{self.cinema_name}] ⛔ PLAYBACK-Dialog erkannt → KEIN Reboot.")
-                if page.locator(self.SEL_DIALOG_CLOSE).count() > 0:
-                    page.locator(self.SEL_DIALOG_CLOSE).click()
-                    self.logger.info(f"[{self.cinema_name}] Power-Dialog geschlossen.")
                 return RebootOutcome(
                     result=RebootResult.BLOCKED_BY_PLAYBACK,
                     message="IMS3000 Playback läuft – Reboot abgebrochen.",
                 )
-            elif dtype == "ingest":
+            if dtype == "ingest":
                 self.logger.critical(
                     f"[{self.cinema_name}] ⛔ INGEST-Dialog erkannt → KEIN Reboot.")
-                if page.locator(self.SEL_DIALOG_CLOSE).count() > 0:
-                    page.locator(self.SEL_DIALOG_CLOSE).click()
-                    self.logger.info(f"[{self.cinema_name}] Power-Dialog geschlossen.")
                 return RebootOutcome(
                     result=RebootResult.BLOCKED_BY_TRANSFER,
                     message="IMS3000 Ingest läuft – Reboot abgebrochen.",
                 )
-            else:
-                self.logger.info(
-                    f"[{self.cinema_name}] Reboot-Bestätigung akzeptiert – Reboot läuft.")
+            self.logger.critical(
+                f"[{self.cinema_name}] ⛔ Unbekannter Dialog '{msg}' → abgelehnt, KEIN Reboot.")
+            self.take_screenshot_on_error(page, "ims3000_unknown_dialog")
+            return RebootOutcome(
+                result=RebootResult.UI_UNCLEAR,
+                message=f"IMS3000 zeigte einen unbekannten Dialog (abgelehnt): {msg}",
+            )
 
-        # Kein blockierender Dialog → Countdown abwarten
-        self.logger.info(f"[{self.cinema_name}] Warte auf Reboot-Countdown...")
-        countdown_found = self._wait_for_countdown(page)
-        if not countdown_found:
+        if page.locator(self.SEL_COUNTDOWN).count() > 0:
+            self.logger.info(
+                f"[{self.cinema_name}] IMS3000 Countdown erkannt "
+                "('System will reboot in...') – warte, nichts klicken.")
+            return None
+
+        # Weder Dialog noch Countdown: nur weitermachen, wenn der Server wirklich herunterfährt,
+        # sonst würde der Lauf als Erfolg gelten, obwohl nichts passiert ist.
+        self.logger.warning(
+            f"[{self.cinema_name}] ⚠️  Weder Countdown noch Dialog erkannt – prüfe ob der Server herunterfährt...")
+        self.take_screenshot_on_error(page, "ims3000_countdown_missing")
+        if self._server_goes_down():
             self.logger.warning(
-                f"[{self.cinema_name}] ⚠️  Countdown NICHT erkannt – Reboot evtl. nicht gestartet!")
-            self.take_screenshot_on_error(page, "ims3000_countdown_missing")
-        return None
+                f"[{self.cinema_name}] Server antwortet nicht mehr – Reboot läuft offenbar doch.")
+            return None
+        return RebootOutcome(
+            result=RebootResult.UI_UNCLEAR,
+            message="IMS3000: Nach 'Reboot' weder Countdown noch Dialog, Server blieb erreichbar.",
+        )
+
+    def _close_power_dialog(self, page: Page) -> None:
+        if page.locator(self.SEL_DIALOG_CLOSE).count() > 0:
+            page.locator(self.SEL_DIALOG_CLOSE).click()
+            self.logger.info(f"[{self.cinema_name}] Power-Dialog geschlossen.")
+
+    def _server_goes_down(self) -> bool:
+        """True, sobald der Server nicht mehr antwortet (Reboot läuft doch)."""
+        deadline = time.time() + self.SHUTDOWN_DETECT_SECONDS
+        while time.time() < deadline:
+            if not self.is_reachable():
+                return True
+            time.sleep(5)
+        return False
 
     def _handle_popup(self, page: Page) -> Optional[RebootOutcome]:
         """
@@ -394,17 +423,18 @@ class IMS3000Handler(BaseHandler):
 
         return RebootOutcome(result=result, message=message)
 
-    def _wait_for_countdown(self, page: Page) -> bool:
-        """Wartet auf IMS3000 Countdown-Text. Nichts klicken! Gibt True zurück wenn erkannt."""
-        try:
-            page.locator(self.SEL_COUNTDOWN).wait_for(timeout=10_000)
-            self.logger.info(
-                f"[{self.cinema_name}] IMS3000 Countdown erkannt "
-                "('System will reboot in...') – warte, nichts klicken.")
-            return True
-        except PlaywrightTimeout:
-            self.logger.debug("IMS3000 Countdown nicht erkannt – Reboot läuft vermutlich.")
-            return False
+    def _wait_for_reboot_reaction(self, page: Page, dialog_result: list) -> None:
+        """Wartet, bis der Server mit Dialog oder Countdown reagiert. Nichts klicken!
+
+        wait_for_timeout statt time.sleep, weil Playwright Dialog-Ereignisse nur
+        während eigener Aufrufe an den Handler zustellt.
+        """
+        waited_ms = 0
+        while waited_ms < self.REBOOT_REACTION_TIMEOUT_MS:
+            if dialog_result or page.locator(self.SEL_COUNTDOWN).count() > 0:
+                return
+            page.wait_for_timeout(500)
+            waited_ms += 500
 
     # ── Post-Login ────────────────────────────────────────────────────────────
 
