@@ -111,26 +111,30 @@ flowchart LR
     G -->|≤60min bis Fenster-Ende| I[+15min]
 ```
 
-## Auto-Updater (vereinfacht nach Versuch 6)
+## Auto-Updater (Stand 28.11.2026)
 
 ```mermaid
 sequenceDiagram
     participant U as updater (Thread)
     participant A as app_state
-    participant M as main finally-Block
-    participant N as NSSM
+    participant M as main (Ende der Hauptschleife)
+    participant N as NSSM-Dienst (LocalSystem)
+    participant T as Telegram
 
     loop alle 30s
-        U->>U: git fetch + diff HEAD
+        U->>U: git fetch + rev-list HEAD..FETCH_HEAD
         alt neuer Commit
+            U->>U: git pull (+ pip bei geänderter requirements.txt)
+            U->>T: Update installiert
             U->>A: signal_update()
             A-->>M: update_available=True · shutdown=True
-            M->>M: _release_single_instance_lock()
-            M->>M: subprocess.Popen(python main.py, CREATE_BREAKAWAY_FROM_JOB)
-            M->>M: os._exit(0)
+            M->>M: sys.exit(0)
+            N->>N: AppExit Restart → startet main.py neu
+        else Git-Fehler (z.B. dubious ownership)
+            U->>U: WARNING ins Log
+            U->>T: Alarm nach 10 Fehlschlägen in Folge
         end
     end
-    Note over N: sys.exit(0) → NSSM startet neu (kein manueller Spawn mehr)
 ```
 
 ## Telegram-Dialog-Systeme
@@ -144,11 +148,10 @@ Cancel/Reset: immer BEIDE zurücksetzen → _ld_reset(chat_id) + _dm.reset()
 ## Einzelinstanz-Lock
 
 ```
-Port 47392 TCP bind auf 127.0.0.1
-Vor os.execv() / Popen+exit: _release_single_instance_lock()
-Doppelinstanz-Root-Cause: ungeklärt (VBS → 2× Python beim ersten Start)
-Ausgeschlossen: Autostart-Ordner, Task Scheduler, VBS-Inhalt
-Nächster Debug-Schritt: Sysinternals Process Monitor
+Port 47392 TCP bind auf 127.0.0.1, nur im Dauerbetrieb (is_daemon)
+Update-Neustart: sys.exit(0) + NSSM → alter Prozess endet vorher, keine Freigabe nötig
+Zwei Prozesse pro Dienst (nssm → pythonw → pythonw): sehr wahrscheinlich venv-Starter + Interpreter
+Bestätigung offen: Programmpfade per Admin-PowerShell lesen (siehe CLAUDE.md)
 ```
 
 ## Bug-Historie (alle behoben)
@@ -161,7 +164,7 @@ Nächster Debug-Schritt: Sysinternals Process Monitor
 | 4 | scheduler.py | BLOCKED ohne Retry → is_due() gab jede Minute True | explizite False-Rückgabe |
 | 5 | updater.py | git nicht im PATH (NSSM als SYSTEM) | `_find_git()` sucht explizit |
 | 6 | main.py | Playwright-Binary fehlte für SYSTEM-Dienst | Auto-Install beim Start |
-| 7 | main.py | os.execv() → 2 Instanzen | Popen+CREATE_BREAKAWAY+os._exit(0) |
+| 7 | main.py | os.execv() → 2 Instanzen | ersetzt durch sys.exit(0) + NSSM-Neustart (Popen-Varianten wieder verworfen) |
 | 8 | watchdog_cinema.py | bind() auf 47392 → Port-Konflikt | connect() statt bind() |
 | 9 | lamp_config.py | pending-Kinos mit projector_ip wurden trotzdem in SNMP+Health-Monitor aufgenommen | `c.get("type") != "pending"` Filter |
 | 10 | config.py + lamp_config.py | type=pending in config.yaml erforderte manuelle User-Aktion | `cinema_overrides.yaml` + `_apply_overrides()` |
@@ -185,7 +188,8 @@ state_manager : alle mutierenden Methoden mit self._lock
               : _get_cinema() niemals außerhalb Lock
 telegram      : Exception-Handler per-Update
 cancel        : _ld_reset(chat_id) + _dm.reset()
-updater       : _release_single_instance_lock() vor os.execv()/Popen
+updater       : Neustart nur über sys.exit(0) + NSSM, nie os.execv()/Popen
+logging       : Token maskieren (logger_setup._MaskingFormatter), urllib3 ab WARNING
 git           : config.yaml niemals committen
 code          : keine WAS-Kommentare, nur WARUM wenn nicht offensichtlich
 workflow      : Plan → Freigabe → Implementierung

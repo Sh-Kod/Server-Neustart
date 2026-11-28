@@ -215,11 +215,11 @@ class RebootEngine:
                 # DoreMi-/IMS-Prüfung folgt noch als zweite Sicherheitsschranke
                 logger.info(f"[{cinema_name}] Projektor-Lampe AUS ✓ – DoreMi-Check folgt.")
             else:
-                # None = Projektor OFFLINE (nachts stromlos) oder Antwort unklar
-                # → Lampen-Check übersprungen, DoreMi-Prüfung entscheidet allein
+                # None = Projektor offline (nachts stromlos), kein Laser-/Lampenwert in der
+                # Antwort oder Antwort unklar → Server-Prüfung entscheidet allein
                 logger.info(
-                    f"[{cinema_name}] Projektor nicht erreichbar (OFFLINE/stromlos) – "
-                    f"Lampen-Check übersprungen, DoreMi-Check läuft weiter."
+                    f"[{cinema_name}] Projektor-Status nicht lesbar (offline oder kein "
+                    f"Laser-/Lampenwert) – Lampen-Check übersprungen, Server-Check entscheidet allein."
                 )
         else:
             logger.debug(f"[{cinema_name}] Kein projector_ip konfiguriert – Projektor-Check übersprungen.")

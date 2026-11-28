@@ -566,7 +566,11 @@ def main():
         logger.info("Telegram-Bot deaktiviert (telegram.enabled = false).")
 
     # Hintergrund-Updater starten (prüft alle 30 Sek. auf neue Commits)
-    start_background_updater(app_state, notify_fn=telegram.send_update_installed)
+    start_background_updater(
+        app_state,
+        notify_fn=telegram.send_update_installed,
+        alert_fn=telegram.send_status,
+    )
 
     # Lampen-Monitor starten
     if lamp_monitor:

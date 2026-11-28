@@ -1,5 +1,19 @@
 # CONTEXT.md
 
+## Stand 28.11.2026
+
+- **Auto-Updater war seit 13.05. still ausgefallen** (PC lief 6 Commits hinter `main`, Playwright-Fix und Kino-6/7-Änderung fehlten). Ursache: Dienst läuft als `LocalSystem`, Ordner gehört `Projektion` → Git „dubious ownership"; der Code meldete das nur auf DEBUG. Fix am PC: `git config --system --add safe.directory C:/Users/Projektion/Server-Neustart` + `Restart-Service CinemaReboot`. Danach zog der Dienst die 6 Commits (PC auf `7afd7a7`), `FETCH_HEAD` wird wieder geschrieben.
+- **Updater meldet Fehler jetzt laut**: WARNING im Log, Telegram-Alarm nach 10 Fehlschlägen in Folge (5 Minuten), Info bei Wiederherstellung (`updater.py`, `main.py`).
+- **Reboots geprüft**: Donnerstage 12.11., 19.11., 26.11.2026 liefen für alle 10 aktiven Kinos (01–05, 08, 09, 11–13) erfolgreich, 05:05 und 05:10 Uhr, ca. 250 s je Kino. Kino 06, 07, 10 sind in `config.yaml` deaktiviert.
+- **Telegram-Token im Log**: `urllib3` schrieb auf DEBUG jede `getUpdates`-URL samt Token in die Logdatei. Jetzt: Masken-Formatter in `logger_setup.py`, `urllib3` ab WARNING. Der Token stand bis dahin in den Logs der letzten 21 Tage; ein Austausch über BotFather bleibt Entscheidung des Betreibers.
+- **Logs**: 22 Dateien, ca. 20 MB, durch Rotation begrenzt (21 Tage). Am 26.11. waren 52 % der Zeilen `urllib3`, 22 % „Monitor pausiert" (Health-Monitor, jede Minute) und 21 % die Hauptschleife (jede Minute). Die Datei wird jetzt ab INFO geschrieben (DEBUG nur mit `--verbose`), zusätzlich gibt es `logs/cinema_events.log` mit 365 Tagen Aufbewahrung für Warnungen, Fehler, Reboot-Ergebnisse, Updates und Lampenchecks.
+- **Doppelinstanz**: Jeder Dienst hat genau eine Kette `nssm → pythonw → pythonw`, nur ein Prozess hält Port 47392. Sehr wahrscheinlich der venv-Starter, noch nicht per Programmpfad belegt (siehe CLAUDE.md).
+- **Netzwerk**: PC hängt im Techniknetz (172.20.0.0/16, Kino n hat Server `172.20.(20+n).11` und Projektor `172.20.(20+n).21`) und im Kassennetz (192.168.2.0/24). Ping am 28.11.: alle 13 Server erreichbar, Projektoren 10 von 13 (nicht erreichbar: Kino 06, 07, 10).
+- **Kino 06, 07, 10 (Info vom Betreiber, noch nicht umgesetzt)**: Christie-Laser-Projektoren mit eingebautem Server. Neustart während Vorstellung oder Ingest wird nicht verhindert → kein automatischer Neustart, keine Lampenprüfung, kein Health-Monitor. 06/07 dauerhaft, Kino 10 ist ein Leihgerät und wird Anfang Januar 2027 wieder durch Barco + Doremi ersetzt; dann alles wieder freigeben. `cinema_overrides.yaml` enthält bisher nur 06 und 07. Geplant danach: Christie-Zustand (grün/gelb/rot) per Telegram überwachen, Modell und Protokoll erst recherchieren.
+- **Kino 08 gehärtet (`ims3000.py`)**: Logs vom 12.–26.11. zeigen, dass im Ruhezustand nach dem Reboot-Klick **kein** Dialog erscheint, sondern direkt der Countdown. Deshalb wird jetzt **jeder** Dialog abgelehnt (vorher wurden unbekannte bestätigt). Auf Dialog oder Countdown wird bis 15 s gewartet (`wait_for_timeout`, damit Playwright Dialoge zustellt). Kommt keins von beiden, zählt es nur als Reboot, wenn der Server binnen 120 s nicht mehr antwortet, sonst `ui_unclear` statt falschem Erfolg. Mit Attrappe getestet, nicht gegen den echten Server.
+- **Offen bei Kino 08**: Der Pre-Check meldet im Ruhezustand `No-Playback=True` und `Playback-Aktiv=True`; ob „No playback in progress" bei laufendem Film wirklich verschwindet, ist nur durch einen Commit von März belegt und nicht neu geprüft. Die Christie-Laserprüfung liefert „Kein Laser-StatusItem gefunden" und schützt daher nicht; der Server-Dialog ist die Hauptsicherung. `_handle_popup` ist definiert, wird aber nie aufgerufen.
+- **Offen**: Kino 10 meldet donnerstags 20:00 einen SNMP-Timeout im Lampencheck.
+
 ## Erledigt
 
 - **Bug 1 behoben**: `reset_for_new_day()` in `state_manager.py` — hat bisher `in_progress`-Kinos aus abgestürzten Vorläufen (andere Tage) niemals zurückgesetzt → 12 von 13 Kinos seit 16. April nicht rebootet. Fix: nur laufende Prozesse desselben Tages schützen (`last_attempt_at[:10] == today`).
@@ -29,7 +43,7 @@
 - `cinema_reboot/reboot_engine.py` — `_process_outcome()` + `run()`: nutzen `smart_next_retry_time()`
 - `cinema_projector/lamp_config.py` — `projectors`-Filter schließt `type: "pending"` aus; `_apply_overrides()` analog
 - `cinema_overrides.yaml` — neu: kino06/07 auf `type: "pending"` ohne config.yaml-Änderung
-- `main.py` — Einzelinstanz-Lock (TCP-Socket Port 47392), `_release_single_instance_lock()` vor `os.execv()`; `reboot_cinemas` in 4 Stellen
+- `main.py` — Einzelinstanz-Lock (TCP-Socket Port 47392, nur im Dauerbetrieb); `reboot_cinemas` in 4 Stellen (die frühere Freigabe vor `os.execv()` entfiel mit dem Wechsel auf `sys.exit(0)`)
 - `CLAUDE.md` — aktualisiert (Workflows, Sprach- und Kommunikationsregeln ergänzt)
 - `CONTEXT.md` — diese Datei
 - `GRAPH.md` — neu: token-effiziente Wissensbasis (Mermaid-Diagramme)
@@ -119,11 +133,12 @@ Wenn bereits 2 Instanzen laufen (aus einem früheren Start) und beide den Auto-U
 
 ## Offene Probleme
 
-- **Doppelinstanz-Problem (wahrscheinlich gelöst)**: Mit `sys.exit(0)` + NSSM-Neustart entfällt der manuelle `os.execv()`-Spawn — die häufigste Quelle der zweiten Instanz. Beim nächsten automatischen Update beobachten ob noch 2 Instanzen erscheinen. Falls ja → Sysinternals Process Monitor nutzen.
+- **Doppelinstanz-Problem (sehr wahrscheinlich kein Problem)**: Zwei Prozesse pro Dienst sind vermutlich der venv-Starter plus Interpreter. Bestätigung steht aus (siehe Stand 28.11.2026).
 - **Kein automatisches Test-Framework**: Alle Tests erfolgen manuell via `--dry-run` und `--status`.
 
 ## Nächster Schritt
 
-- Nächstes automatisches Update abwarten und per `wmic process where "name='python.exe'" get ProcessId,ParentProcessId,CommandLine /format:list` prüfen ob noch 2 Instanzen erscheinen.
-- Falls keine Doppelinstanz mehr → Problem als endgültig gelöst in CONTEXT.md vermerken.
+- Programmpfade der Python-Prozesse als Administrator lesen (Befehl in CLAUDE.md), um die Doppelinstanz-Frage zu schließen.
+- Kino-08-Pre-Check prüfen, danach Kino 06, 07 und 10 aus Neustart, Lampenprüfung und Health-Monitor nehmen (Kino 10 mit einem Eintrag rückholbar).
+- Danach: Christie-Laser-Projektoren recherchieren und eine Zustandsüberwachung mit Telegram-Alarm planen.
 - Falls Telegram wieder nicht reagiert: Logs in `logs/` prüfen, auf Exception-Muster im `_run_loop` achten.

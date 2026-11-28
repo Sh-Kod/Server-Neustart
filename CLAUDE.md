@@ -31,22 +31,24 @@ cinema_projector/
 - **Zwei Telegram-Dialog-Systeme**: `_lamp_dlg` (dict pro Chat, Lampe/Health/Programm) und `_dm` (DialogManager global, Reboot-Untermenüs). Beide müssen beim Cancel/Reset zurückgesetzt werden.
 - **State-Persistenz**: `state_manager.py` schreibt nach jeder Änderung in `state.json`. Alle Methoden sind Lock-geschützt (nur innerhalb eines Prozesses — kein Cross-Process-Lock).
 - **Status-Lifecycle**: `idle` → `in_progress` → `success` / `error` / `blocked_*` / `offline` / `ui_unclear`. `reset_for_new_day()` setzt täglich zurück — schützt laufende Prozesse desselben Tages via `last_attempt_at[:10] == today`.
-- **Auto-Updater**: Background-Thread prüft alle 30s auf neue Git-Commits. Bei Update → `app_state.signal_update()` → `shutdown_requested=True` → `_release_single_instance_lock()` → `os.execv()` Neustart.
-- **Einzelinstanz-Lock**: TCP-Socket-Bindung auf `127.0.0.1:47392`. Muss vor `os.execv()` explizit freigegeben werden, damit der Neustart-Prozess die Sperre übernehmen kann.
+- **Betrieb**: Windows-Dienste `CinemaReboot` und `CinemaWatchdog` über NSSM, Konto `LocalSystem`, `AppExit` = Restart. Der Projektordner gehört dem Benutzer `Projektion`.
+- **Auto-Updater**: Background-Thread prüft alle 30s per `git fetch` auf neue Commits des ausgecheckten Zweigs (PC läuft auf `main`). Bei Update → `git pull` → `app_state.signal_update()` → `sys.exit(0)` → NSSM startet den Dienst neu. Fehler (z.B. Git-Besitzerkonflikt) werden als WARNING geloggt und nach 10 Fehlschlägen in Folge per Telegram gemeldet.
+- **Einzelinstanz-Lock**: TCP-Socket-Bindung auf `127.0.0.1:47392`, nur im Dauerbetrieb (`is_daemon`). Mit `sys.exit(0)` + NSSM-Neustart ist kein explizites Freigeben mehr nötig, weil der alte Prozess vorher endet.
+- **Logs**: `logs/cinema_reboot.log` (ab INFO, DEBUG nur mit `--verbose`, 21 Tage) und `logs/cinema_events.log` (Warnungen/Fehler plus Reboot-, Update- und Lampen-Meldungen, 365 Tage). Der Telegram-Token wird in beiden maskiert (`***TOKEN***`).
+- **Kino 06, 07, 10**: Christie-Laser-Projektoren mit eingebautem Server. Kein Schutz gegen Neustart während Vorstellung oder Ingest → bleiben aus Neustart, Lampenprüfung und Health-Monitor. Kino 06/07 dauerhaft, Kino 10 nur bis ca. Januar 2027 (Leihgerät, danach wieder Barco + Doremi). Umsetzung über `cinema_overrides.yaml` (Stand: nur 06/07 eingetragen).
 - **Adaptives Retry-Intervall**: `scheduler.smart_next_retry_time()` — 60 Min normal, 15 Min in der letzten Stunde des Wartungsfensters. Konfigurierbar via `short_retry_interval_minutes` / `short_retry_threshold_minutes`.
 - **Pending-Runs**: `app_state.request_run(cinema_id)` → nächster Loop-Zyklus verarbeitet via `engine.run()` ohne weitere Checks.
 - **Parallelisierung**: Optional via `parallel_reboot: true` in config; nutzt `engine.run_parallel()`.
 
-### Bekanntes Problem — Doppelinstanz
+### Doppelinstanz — Stand 28.11.2026 (sehr wahrscheinlich kein Problem)
 
-1 VBS-Klick erzeugt trotz Lock 2 Python-Instanzen. Root Cause ungeklärt. **Nicht nochmal dieselben Ansätze probieren** — alle drei sind gescheitert:
-- `msvcrt.locking()`: Handle wird bei `os.execv()` vererbt → neuer Prozess kann dieselbe Byte-Region erneut sperren
-- Named Mutex via `ctypes.windll.kernel32.CreateMutexW`: `GetLastError()` nach dem ctypes-Aufruf ist unzuverlässig — Python-interne Aufrufe können Fehlerwert 183 überschreiben
-- TCP-Socket `socket.bind(("127.0.0.1", 47392))`: verhindert manuelle Doppelklicks, aber nicht die 2. Instanz beim allerersten Start
+Früher zeigten 2 Python-Prozesse pro Start eine Doppelinstanz an. Auf dem PC zeigt jeder Dienst genau eine Kette `nssm → pythonw → pythonw`, und nur ein Prozess hält den Port 47392. Das passt zum venv-Starter unter Windows, der den eigentlichen Interpreter als Kindprozess startet. **Noch nicht belegt**, weil die Programmpfade nur mit Administratorrechten lesbar sind:
+```
+Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" | Select ProcessId,ParentProcessId,ExecutablePath,CommandLine | Format-List
+```
+Wäre der Elternprozess `venv\Scripts\pythonw.exe` und das Kind das Basis-Python, ist es bestätigt.
 
-Ausgeschlossen: Windows Autostart-Ordner (leer), Task Scheduler (kein Eintrag), VBS-Inhalt (nur ein Run-Aufruf).
-Risiken: Race-Condition beim Reboot (~1s), Telegram-Antworten auf zufällige Instanz, `state.json`-Schreibkonflikte.
-**Nächster Schritt**: `wmic process where "name='python.exe'" get ProcessId,ParentProcessId,CommandLine`
+Alte Ansätze, die nicht funktionierten (nicht wiederholen): `msvcrt.locking()` (Handle wird bei `os.execv()` vererbt), Named Mutex per ctypes (`GetLastError()` unzuverlässig). Der TCP-Socket auf 47392 blieb. `os.execv()` und `Popen`+`os._exit()` wurden durch `sys.exit(0)` + NSSM ersetzt.
 
 ## HOW — Befehle & Workflows
 
@@ -77,12 +79,20 @@ takeown /f ".git" /r /d j
 icacls ".git" /grant "Projektion:(OI)(CI)F" /T
 ```
 
+**Updater zieht nicht mehr** (Telegram-Alarm „Auto-Updater defekt" oder WARNING im Log): Der Dienst läuft als `LocalSystem`, der Ordner gehört `Projektion` → Git meldet „dubious ownership". Einmalig in einer PowerShell als Administrator, auch nach jedem `takeown` auf `.git`:
+```
+git config --system --add safe.directory C:/Users/Projektion/Server-Neustart
+Restart-Service CinemaReboot
+```
+Diesen Fehler gab es vom 13.05. bis 28.11.2026; der PC lief dadurch 6 Commits hinter `main`.
+
 ## Regeln
 
 - Alle state-mutierenden Methoden in `StateManager` immer mit `self._lock` absichern.
 - `_save()` nur mit bereits gehaltenem Lock aufrufen; `_get_cinema()` niemals außerhalb des Locks.
 - Exception-Handler in `_run_loop` immer per-Update (nicht per-Batch) — sonst fallen ganze Batches aus.
 - Beim Cancel im Telegram-Handler immer BEIDE Dialog-Systeme zurücksetzen: `_ld_reset(chat_id)` UND `_dm.reset()`.
-- `_release_single_instance_lock()` immer vor `os.execv()` aufrufen.
+- Neustart nach Update immer über `sys.exit(0)` und den Dienstmanager, nie über `os.execv()` oder einen selbst gestarteten Prozess.
+- Tokens, Passwörter und Chat-IDs nie ins Log schreiben; Telegram-URLs enthalten den Token (Masken-Formatter in `logger_setup.py` nicht umgehen).
 - Keine Kommentare die das WAS erklären — nur das WARUM wenn nicht offensichtlich.
 - `config.yaml` niemals committen (enthält Passwörter/IPs).
